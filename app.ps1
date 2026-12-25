@@ -13,14 +13,15 @@ $UpdateLog    = Join-Path $ToolDir 'last-update.txt'
 $SettingsFile = Join-Path $Root 'settings.json'
 $ErrorLogFile = Join-Path $Root 'error-log.txt'
 
-$ListCount   = 20   # 최근 다시보기 목록 개수
-$Connections = 4    # 동시에 받는 조각 수
+$ListCount = 20   # 최근 다시보기 목록 개수
+$SpeedLevels = @(4, 8, 16)   # 다운로드 속도 버튼별 동시 연결 수 (보통/빠름/최대)
 
 # ---------------------------------------------------------------- 설정
 
 $script:Settings = [pscustomobject]@{
-    Channel = 'unikun52'
-    SaveDir = (Join-Path $Root '영상')
+    Channel     = 'unikun52'
+    SaveDir     = (Join-Path $Root '영상')
+    Connections = 8
 }
 
 function Read-Settings {
@@ -29,6 +30,7 @@ function Read-Settings {
         $s = Get-Content -LiteralPath $SettingsFile -Raw -Encoding UTF8 | ConvertFrom-Json
         if ($s.Channel) { $script:Settings.Channel = "$($s.Channel)".Trim().ToLower() }
         if ($s.SaveDir) { $script:Settings.SaveDir = "$($s.SaveDir)" }
+        if ($s.Connections -and ($SpeedLevels -contains [int]$s.Connections)) { $script:Settings.Connections = [int]$s.Connections }
     }
     catch { }
 }
@@ -173,7 +175,7 @@ function Invoke-Tick {
 
     $j = $script:Job
     if (-not $j) { return }
-    $budget = 400
+    $budget = 2000
     foreach ($key in @('Out', 'Err')) {
         $reader = if ($key -eq 'Out') { $j.Proc.StandardOutput } else { $j.Proc.StandardError }
         while ($j[$key] -and $j[$key].IsCompleted -and $budget -gt 0) {
@@ -556,6 +558,14 @@ $Xaml = @'
                 <RadioButton x:Name="Q480" GroupName="Quality" Content="480p" Style="{StaticResource Chip}"/>
               </WrapPanel>
 
+              <TextBlock Text="다운로드 속도" Style="{StaticResource Label}"/>
+              <WrapPanel>
+                <RadioButton x:Name="Speed4" GroupName="Speed" Content="보통" Style="{StaticResource Chip}" ToolTip="동시에 4개씩 받습니다"/>
+                <RadioButton x:Name="Speed8" GroupName="Speed" Content="빠름" Style="{StaticResource Chip}" ToolTip="동시에 8개씩 받습니다"/>
+                <RadioButton x:Name="Speed16" GroupName="Speed" Content="최대" Style="{StaticResource Chip}" ToolTip="동시에 16개씩 받습니다"/>
+              </WrapPanel>
+              <TextBlock Text="받다가 자꾸 끊기거나 오류가 나면 한 단계 낮춰 보세요." Foreground="#5F6873" FontSize="11" Margin="2,-2,0,0" TextWrapping="Wrap"/>
+
               <TextBlock Text="범위" Style="{StaticResource Label}"/>
               <WrapPanel>
                 <RadioButton x:Name="RangeAll" GroupName="Range" Content="전체" Style="{StaticResource Chip}" IsChecked="True"/>
@@ -622,7 +632,7 @@ $Xaml = @'
 '@
 
 $UiNames = @('SubTitle', 'UrlBox', 'FetchBtn', 'RefreshBtn', 'ChannelBox', 'ListTitle', 'VideoList', 'ListHint',
-    'SelHint', 'SelThumb', 'SelTitle', 'SelMeta', 'Q0', 'Q1080', 'Q720', 'Q480', 'RangeAll', 'RangePart',
+    'SelHint', 'SelThumb', 'SelTitle', 'SelMeta', 'Q0', 'Q1080', 'Q720', 'Q480', 'Speed4', 'Speed8', 'Speed16', 'RangeAll', 'RangePart',
     'RangePanel', 'StartBox', 'EndBox', 'SaveDirText', 'DirBtn', 'FreeText', 'DownloadBtn',
     'OpenFileBtn', 'OpenDirBtn', 'CancelBtn', 'LogBtn', 'StatusText', 'DetailText', 'ProgBar', 'LogBox')
 
@@ -672,7 +682,7 @@ function Add-Log([string]$Line) {
 
 function Set-Busy([bool]$Busy) {
     foreach ($n in @('UrlBox', 'FetchBtn', 'RefreshBtn', 'ChannelBox', 'VideoList', 'DirBtn', 'DownloadBtn',
-            'Q0', 'Q1080', 'Q720', 'Q480', 'RangeAll', 'RangePart', 'StartBox', 'EndBox')) {
+            'Q0', 'Q1080', 'Q720', 'Q480', 'Speed4', 'Speed8', 'Speed16', 'RangeAll', 'RangePart', 'StartBox', 'EndBox')) {
         $ui[$n].IsEnabled = -not $Busy
     }
 }
@@ -754,6 +764,16 @@ function Show-Channel {
 
 function Get-ChannelInput { return $ui.ChannelBox.Text }
 
+function Show-Speed {
+    $ui["Speed$($script:Settings.Connections)"].IsChecked = $true
+}
+
+function Set-Speed([int]$Count) {
+    if ($script:Settings.Connections -eq $Count) { return }
+    $script:Settings.Connections = $Count
+    Save-Settings
+}
+
 function Get-Options {
     $height = 0
     if ($ui.Q1080.IsChecked) { $height = 1080 }
@@ -777,6 +797,7 @@ function Get-Options {
 function Start-Startup {
     Read-Settings
     Show-Channel
+    Show-Speed
     Show-SaveDir
     Show-Selected $null
     if (Test-ToolsReady) { Resume-Startup; return }
@@ -936,11 +957,12 @@ function Start-Download {
     $name = '[%(timestamp+32400>%Y-%m-%d)s] %(title).80s [%(height)sp] [%(id)s]'
     $toolArgs = @(
         '--no-playlist', '--windows-filenames', '--ffmpeg-location', $ToolDir, '-P', $dir,
-        '-N', "$Connections", '--continue',
+        '-N', "$($script:Settings.Connections)", '--continue',
         '--retries', '20', '--fragment-retries', '50', '--retry-sleep', 'fragment:exp=1:20',
         '--abort-on-unavailable-fragments',
         '--merge-output-format', 'mp4', '--remux-video', 'mp4',
-        '--newline', '--progress', '--no-quiet',
+        # 진행률은 0.5초마다 한 번만 출력합니다. 너무 자주 출력하면 창이 따라가지 못해 다운로드까지 느려집니다.
+        '--newline', '--progress', '--no-quiet', '--progress-delta', '0.5',
         '--progress-template', 'download:PROG|%(progress._percent)s|%(progress._speed_str)s|%(progress._eta_str)s|%(progress._downloaded_bytes_str)s|%(progress._total_bytes_estimate_str)s',
         '--print', 'after_move:DONE|%(filepath)s'
     )
@@ -1103,6 +1125,9 @@ function Start-Gui {
     $ui.VideoList.Add_MouseDoubleClick({
         if ($ui.VideoList.SelectedItem) { $script:Retried = $false; Start-Download }
     })
+    $ui.Speed4.Add_Checked({ Set-Speed 4 })
+    $ui.Speed8.Add_Checked({ Set-Speed 8 })
+    $ui.Speed16.Add_Checked({ Set-Speed 16 })
     $ui.RangePart.Add_Checked({ $ui.RangePanel.Visibility = 'Visible' })
     $ui.RangeAll.Add_Checked({ $ui.RangePanel.Visibility = 'Collapsed' })
     $ui.DirBtn.Add_Click({ Select-SaveDir })
