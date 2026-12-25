@@ -1,0 +1,12 @@
+# 처음 실행할 때 자동으로 받는 도구
+도구/
+
+# 받은 영상
+영상/
+*.mp4
+*.part
+*.ytdl
+
+# 개인 설정과 로그
+settings.json
+error-log.txt
